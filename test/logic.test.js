@@ -88,7 +88,15 @@ check('relay decision drops private messages, echoes and the login command', () 
 })
 
 // ---- auto shard withdraw parsing (lib/shards.js)
-const { parseShardBalance, isShardLimitMessage } = require('../lib/shards')
+const {
+  parseShardBalance,
+  isShardLimitMessage,
+  shardWithdrawAllowance,
+  recordShardWithdraw,
+  SHARD_BALANCE_CMD,
+  SHARD_WITHDRAW_CMD,
+  SHARD_MAX_WITHDRAWS_PER_DAY
+} = require('../lib/shards')
 check('shard balance formats parse, commas included', () => {
   assert.strictEqual(parseShardBalance('Shards: 1,250'), 1250)
   assert.strictEqual(parseShardBalance('Your shards balance is 500'), 500)
@@ -105,6 +113,21 @@ check('shard daily-limit / error messages detected', () => {
   assert.strictEqual(isShardLimitMessage('Error: insufficient shards'), true)
   assert.strictEqual(isShardLimitMessage('Successfully withdrew 500 shards'), false)
   assert.strictEqual(isShardLimitMessage('Shards: 1,250'), false)
+})
+
+check('shard commands and daily cap of 2 withdraws', () => {
+  assert.strictEqual(SHARD_BALANCE_CMD, '/shard')
+  assert.strictEqual(SHARD_WITHDRAW_CMD, '/shard withdraw 500')
+  assert.strictEqual(SHARD_MAX_WITHDRAWS_PER_DAY, 2)
+  let state = { date: '', count: 0 }
+  assert.strictEqual(shardWithdrawAllowance(state, '2026-12-31').allowed, true)
+  state = recordShardWithdraw(state, '2026-12-31')
+  assert.strictEqual(shardWithdrawAllowance(state, '2026-12-31').remaining, 1)
+  state = recordShardWithdraw(state, '2026-12-31')
+  assert.strictEqual(shardWithdrawAllowance(state, '2026-12-31').allowed, false)
+  // next Asia/Dhaka day resets
+  assert.strictEqual(shardWithdrawAllowance(state, '2027-01-01').allowed, true)
+  assert.strictEqual(shardWithdrawAllowance(state, '2027-01-01').count, 0)
 })
 
 console.log(`\nAll ${passed} logic tests passed.`)
