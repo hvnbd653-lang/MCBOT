@@ -7,7 +7,11 @@
 // retrying until it is back in game.
 //
 // Discord control (private server, no user allowlist):
-//   - In-game chat is relayed to the Discord general and bot-logs channels.
+//   - In-game chat is relayed to the Discord general and bot-logs
+//     channels Madara-style: player chat as "<PlayerName> message"
+//     (no rank/team tags), server lines as readable text. A player
+//     message mentioning Rafi (rafi / .Rafi_PRX / alxxq) prepends a
+//     real Discord mention so it pings him; nothing else pings.
 //   - Plain text typed in the general or panel channel goes to in-game
 //     chat exactly as typed, so "/rtp" (or any slash command) runs as an
 //     in-game command.
@@ -45,6 +49,10 @@ const {
   SHARD_WITHDRAW_CMD,
   SHARD_MAX_WITHDRAWS_PER_DAY
 } = require('./lib/shards')
+const {
+  buildRelayMessage,
+  RAFI_DISCORD_ID
+} = require('./lib/relay-format')
 
 // ------------------------------------------------------------- config
 const MC_HOST = 'mc.hvnbd.net'
@@ -409,9 +417,10 @@ function startBot () {
         log('Server asked for login (raw), sending command...')
         setTimeout(sendLogin, 1500)
       }
-      // relay -> Discord, with the sender's in-game name when known
-      const out = senderName ? `<${senderName}> ${s}` : prettyRelay(s)
-      sendToDiscord(sanitize(out))
+      // relay -> Discord Madara-style: "<PlayerName> message" with no
+      // rank/team tags; a Rafi mention in player chat pings him.
+      const relay = buildRelayMessage(s, senderName)
+      sendToDiscord(relay.content, relay.pingRafi)
     } catch (e) { /* ignore */ }
   })
 
@@ -448,27 +457,18 @@ function scheduleReconnect () {
 function sanitize (s) {
   return String(s).replace(/@/g, '@\u200b') // stop @everyone / @here pings
 }
-function sendToDiscord (text) {
+function sendToDiscord (text, pingRafi) {
   // In-game chat/server messages relay to general AND bot-logs.
-  const out = String(text).slice(0, 1900)
-  if (discordGeneralChannel) discordGeneralChannel.send(out).catch(() => {})
+  // Mentions never ping except Rafi's, and only when buildRelayMessage
+  // flagged a Rafi mention in player chat (pingRafi).
+  const payload = {
+    content: String(text).slice(0, 1900),
+    allowedMentions: pingRafi ? { users: [RAFI_DISCORD_ID] } : { parse: [] }
+  }
+  if (discordGeneralChannel) discordGeneralChannel.send(payload).catch(() => {})
   if (discordLogChannel && discordLogChannel !== discordGeneralChannel) {
-    discordLogChannel.send(out).catch(() => {})
+    discordLogChannel.send(payload).catch(() => {})
   }
-}
-
-// Turn HavenCraft-style "RANK name » message" into clean "<name> message".
-// Anything else (auctions, join/leave, system) is passed through as-is.
-function prettyRelay (s) {
-  const clean = String(s).replace(/§[0-9a-fk-or]/gi, '')
-  const m = clean.match(/^(.*?)»\s*([\s\S]*)$/)
-  if (m) {
-    const tokens = m[1].trim().split(/\s+/)
-    let name = tokens[tokens.length - 1] || ''
-    name = name.replace(/^[^a-zA-Z0-9_]+/, '').replace(/[^a-zA-Z0-9_]+$/, '')
-    if (name) return `<${name}> ${m[2].trim()}`
-  }
-  return clean.trim()
 }
 
 // Resolve a chat packet sender UUID -> player name via the tab list.

@@ -28,6 +28,14 @@ Special commands:
 
 Private messages sent to the bot in game are never relayed to Discord.
 
+Relay format is Madara-style: player chat appears as
+`<PlayerName> message` with no rank/team tags, and server/system
+lines (join/leave, team notices, announcements) appear as readable
+text. If a player message mentions Rafi (`rafi`, `.Rafi_PRX` or
+`alxxq`), a mention line is prepended so it pings him on Discord.
+Nothing else in the relay can ping — `@everyone` and other mentions
+in in-game text are neutralised.
+
 ## Auto shard withdraw
 
 Shortly after login, and then every 10 minutes, the bot checks its own
