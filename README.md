@@ -26,6 +26,17 @@ Special commands:
 
 Private messages sent to the bot in game are never relayed to Discord.
 
+## Auto shard withdraw
+
+Shortly after login, and then every 10 minutes, the bot checks its own
+shards balance with `/shards`. While the balance is 500 or more it
+automatically sends `/shard withdraw 500`, waits a few seconds,
+re-checks the balance, and repeats (max 4 withdraws per check cycle).
+If the server replies that the daily limit is reached, that it cannot
+withdraw, or with an error, the bot stops attempting withdraws for the
+rest of that day and tries again the next day. Each check, balance and
+withdraw is logged to the Discord panel channel.
+
 ## Railway setup
 
 1. Create a new Railway project and deploy from this GitHub repository.
@@ -49,8 +60,8 @@ No secrets are in the code. Set all five in Railway Variables:
 | `MC_USER` | The Minecraft username the bot joins with |
 | `MC_LOGIN_CMD` | The full AuthMe login command, e.g. `/login <password>` |
 | `DISCORD_TOKEN` | The Discord bot token |
-| `GENERAL_CHANNEL_ID` | Discord general channel ID (in-game chat relay) |
-| `PANEL_CHANNEL_ID` | Discord panel channel ID (control + cards) |
+| `GENERAL_CHANNEL_ID` | Optional, already set in code (1587896535620919348) |
+| `PANEL_CHANNEL_ID` | Optional, already set in code (1587898875086250177) |
 
 To get a channel ID: Discord Settings → Advanced → turn on Developer
 Mode, then right-click the channel → Copy Channel ID.
