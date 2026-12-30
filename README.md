@@ -11,13 +11,12 @@ retrying until it is back in game.
 
 - **Bot-panel channel** — the single main channel. All in-game
   chat/server relay, Rafi mention pings, bot status/login events and
-  shard check events appear here. Plain text typed here goes straight
+  shard withdraw events appear here. Plain text typed here goes straight
   to in-game chat, exactly as typed. Slash commands work too — typing
   `/rtp` runs `/rtp` in game. The special commands below also work here.
-- **Bot-logs channel** — receives only one specific message: the
+- **General channel** — receives only one specific message: the
   shard-withdraw line (`💎 /shard withdraw 500 hoyeche (today 1/2).`)
-  when a withdraw is sent. No chat, no status, no balance checks.
-- **General channel** — no longer used; nothing is sent there.
+  when a withdraw is sent. No chat, no status, nothing else.
 
 Bot-panel has no user allowlist (the Discord server is private), so
 anyone in it can control the bot.
@@ -41,21 +40,16 @@ in in-game text are neutralised.
 
 ## Auto shard withdraw
 
-Shortly after login, and then every 10 minutes, the bot checks its own
-shards balance. `/shard` alone opens a GUI and sends no chat response,
-so the bot tries `/shard`, then `/shards balance`, then
-`/shard balance`, waiting briefly for a chat reply to each and parsing
-any balance it gets. If none of them answers, it logs that in
-bot-panel and retries at the next check — it never withdraws blind.
-While the balance is 500 or more it automatically sends
-`/shard withdraw 500`, waits a few seconds, re-checks the balance, and
-repeats. The daily limit is 1000, so the bot makes at most 2
-withdraws of 500 per day (Asia/Dhaka date). If the server replies that
-the daily limit is reached, that it cannot withdraw, or with an error,
-the bot also stops attempting withdraws for the rest of that day and
-tries again the next day. Balance checks are logged to bot-panel; the
-withdraw line is posted to bot-panel and is the only message sent to
-bot-logs.
+Every day at **00:00 Asia/Dhaka** the bot withdraws twice:
+`/shard withdraw 500`, waits about 10 seconds, then
+`/shard withdraw 500` again — 1000 in total, the daily limit. There
+are no balance checks. If the bot starts after midnight it does not
+withdraw immediately; it waits for the next midnight, and on startup
+it logs the next withdraw time in bot-panel. Each withdraw posts the
+update line to the general channel (the only message general ever
+receives) and a short line in bot-panel. If the server replies that
+the limit is reached, shards are insufficient, or with an error, the
+bot stops for that night and logs it in bot-panel.
 
 ## Railway setup
 
@@ -69,7 +63,7 @@ bot-logs.
 
 The Discord bot needs the **Message Content Intent** enabled in the
 Discord Developer Portal, and permission to read/send messages and add
-reactions in the bot-panel channel, and to send messages in bot-logs.
+reactions in the bot-panel channel, and to send messages in general.
 
 ## Environment variables
 
@@ -81,7 +75,7 @@ No secrets are in the code. Set them in Railway Variables:
 | `MC_LOGIN_CMD` | The full AuthMe login command, e.g. `/login <password>` |
 | `DISCORD_TOKEN` | The Discord bot token |
 | `PANEL_CHANNEL_ID` | Optional, already set in code (1587898875086250177) — the single main channel |
-| `LOG_CHANNEL_ID` | Optional, already set in code (1587898878924169216) — shard-withdraw line only |
+| `LOG_CHANNEL_ID` | Optional, already set in code (1587896535620919348) — shard-withdraw line only |
 | `GENERAL_CHANNEL_ID` | Optional, already set in code (1587896535620919348) — no longer used |
 
 To get a channel ID: Discord Settings → Advanced → turn on Developer

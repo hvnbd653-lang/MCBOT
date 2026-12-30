@@ -12,26 +12,23 @@
 //     (no rank/team tags), server lines as readable text. A player
 //     message mentioning Rafi (rafi / .Rafi_PRX / alxxq) prepends a
 //     real Discord mention so it pings him; nothing else pings.
-//     Status/login events and shard check events also post there.
+//     Status/login events and shard withdraw events also post there.
 //   - Plain text typed in bot-panel goes to in-game chat exactly as
 //     typed, so "/rtp" (or any slash command) runs as an in-game
 //     command.
 //   - Special commands in bot-panel: !p / playerlist and !s / status
 //     image cards (status also shows the bot's inventory; cards
 //     auto-delete after 1 minute).
-//   - bot-logs receives ONLY one specific message: the shard-withdraw
+//   - general receives ONLY one specific message: the shard-withdraw
 //     line when /shard withdraw 500 is sent. No chat, no status, no
 //     balance checks go there. The general channel gets nothing.
-//   - Auto shard withdraw: shortly after login and then every 10
-//     minutes the bot checks its shards balance, trying /shard, then
-//     /shards balance, then /shard balance (/shard alone opens a GUI
-//     with no chat response), and while the balance is 500 or more,
-//     withdraws with /shard withdraw 500 (5s+ cooldown). If no
-//     balance response comes back it logs that in bot-panel and
-//     retries next cycle — it never withdraws blind. The daily limit
-//     is 1000, so at most 2 withdraws of 500 per Asia/Dhaka day. A
-//     daily-limit / cannot-withdraw / error response also stops it
-//     for the rest of the day.
+//   - Auto shard withdraw: every day at 00:00 Asia/Dhaka the bot
+//     withdraws twice — /shard withdraw 500, waits ~10 seconds, then
+//     /shard withdraw 500 again (total 1000, the daily limit). No
+//     balance checks. Starting after midnight never withdraws
+//     immediately; it waits for the next midnight and logs the next
+//     withdraw time in bot-panel on startup. If the server replies
+//     limit / insufficient / error, it stops for that night.
 //
 // Configuration comes from environment variables (Railway Variables):
 //   MC_USER            — Minecraft username the bot joins with
@@ -39,7 +36,7 @@
 //   DISCORD_TOKEN      — Discord bot token
 //   PANEL_CHANNEL_ID   — Discord bot-panel channel ID (the one main
 //                        channel: relay + control + cards + status)
-//   LOG_CHANNEL_ID     — Discord bot-logs channel ID (shard-withdraw
+//   LOG_CHANNEL_ID     — Discord general channel ID (shard-withdraw
 //                        line only, nothing else)
 //   GENERAL_CHANNEL_ID — kept for compatibility, no longer used
 // plus PORT if the host provides one (health server). No secrets in code.
@@ -51,13 +48,14 @@ const {
   relayDecision
 } = require('./lib/panel-commands')
 const {
-  parseShardBalance,
   isShardLimitMessage,
   shardWithdrawAllowance,
   recordShardWithdraw,
-  SHARD_BALANCE_CMDS,
+  msUntilNextDhakaMidnight,
+  nextDhakaMidnight,
   SHARD_WITHDRAW_CMD,
-  SHARD_MAX_WITHDRAWS_PER_DAY
+  SHARD_MAX_WITHDRAWS_PER_DAY,
+  SHARD_WITHDRAW_GAP_MS
 } = require('./lib/shards')
 const {
   buildRelayMessage,
@@ -102,7 +100,7 @@ if (missingEnv.length) {
     'Set them in Railway (Variables tab) and redeploy. ' +
     'The health server stays up so the problem is visible; the bot will not crash-loop.')
 } else {
-  log(`Config OK: joining ${MC_HOST}:${MC_PORT} as ${env.username}, bot-panel channel ${env.panelChannelId} (main), bot-logs channel ${env.logChannelId} (shard-withdraw line only).`)
+  log(`Config OK: joining ${MC_HOST}:${MC_PORT} as ${env.username}, bot-panel channel ${env.panelChannelId} (main), general channel ${env.logChannelId} (shard-withdraw line only).`)
 }
 
 // Health server: if the host provides a PORT (Railway does), answer HTTP
@@ -127,9 +125,9 @@ if (process.env.PORT) {
 
 let discordClient = null
 let discordChannel = null // bot-panel, the single main channel
-let discordLogChannel = null // bot-logs, shard-withdraw line only
+let discordLogChannel = null // general, shard-withdraw line only
 
-// bot-logs gets ONLY the shard-withdraw line (see doWithdraw).
+// general gets ONLY the shard-withdraw line (see doWithdraw).
 // Nothing else may call this.
 function sendToBotLogs (text) {
   if (!discordLogChannel) return
@@ -170,39 +168,24 @@ function sendLogin () {
 }
 
 /* ---------- auto shard withdraw ---------- */
-// Rafi's rule: whenever the bot's shards balance reaches 500, withdraw
-// 500 automatically with exactly "/shard withdraw 500". Balance is
-// checked shortly after login and then every 10 minutes, trying
-// /shard, /shards balance and /shard balance in order (/shard alone
-// opens a GUI and answers nothing in chat). If none of them answers,
-// the cycle ends and retries next check — never a blind withdraw.
-// After each withdraw the balance is re-checked after a short delay and
-// the withdraw repeats while the balance is still >= 500, up to a small
-// max attempts per check cycle, and never more than 2 withdraws per
-// Asia/Dhaka day (daily limit 1000 = 2 x 500). If the server says the daily limit is
-// reached / it cannot withdraw / an error occurred, no more attempts
-// are made that day (Asia/Dhaka date). Only system/server messages
-// received inside the short window after the bot asks for its balance
-// (or right after a withdraw) are treated as balance/limit responses,
-// so ordinary player chat mentioning shards can never trigger this.
-const SHARD_THRESHOLD = 500
-const SHARD_CHECK_INTERVAL_MS = 10 * 60 * 1000
-const SHARD_FIRST_CHECK_MS = 30 * 1000 // after spawn, login has settled
-const SHARD_RECHECK_DELAY_MS = 6000 // also the >5s withdraw cooldown
-const SHARD_RESPONSE_WINDOW_MS = 20000 // limit-message watch after a withdraw
-const SHARD_BALANCE_WAIT_MS = 7000 // wait per balance command before trying the next
-const SHARD_MAX_ATTEMPTS_PER_CYCLE = 4
+// Rafi's rule: every day at 00:00 Asia/Dhaka, withdraw twice —
+// "/shard withdraw 500", wait ~10 seconds, "/shard withdraw 500"
+// again (total 1000, the daily limit). No balance checks. A bot that
+// starts after midnight does NOT withdraw immediately; it waits for
+// the next midnight. Each withdraw posts the update line to general
+// (the only message general ever receives) and a short line in
+// bot-panel. If the server replies limit / insufficient / error
+// shortly after a withdraw, the bot stops for that night (the second
+// withdraw is cancelled) and logs it in bot-panel. Only system/server
+// messages in the short window after a withdraw count, so ordinary
+// player chat mentioning shards can never trigger this.
+const SHARD_RESPONSE_WINDOW_MS = 30000 // limit-message watch after a withdraw
 
-let shardIntervalTimer = null
-let shardFirstTimer = null
-let shardRecheckTimer = null
-let shardResponseTimer = null
-let shardCycleActive = false
-let shardAwaitingBalanceUntil = 0
-let shardBalanceCmdIndex = 0 // which of SHARD_BALANCE_CMDS is being tried
+let shardMidnightTimer = null
+let shardSecondTimer = null
+let shardNightActive = false // between the two midnight withdraws
+let shardStoppedTonight = false
 let shardLastWithdrawAt = 0
-let shardAttemptsThisCycle = 0
-let shardDailyLimitDate = '' // Asia/Dhaka YYYY-MM-DD when limit hit
 let shardWithdrawState = { date: '', count: 0 } // attempted withdraws today
 
 function shardToday () {
@@ -215,153 +198,93 @@ function shardToday () {
 
 function shardLog (msg) {
   log('Shards: ' + msg)
-  // Shard check events go to bot-panel only, never bot-logs.
-  // Guarded: Discord may not be ready yet.
+  // Shard events go to bot-panel only, never general (the withdraw
+  // line itself is the one exception, sent separately below).
   try {
     sendToDiscord(sanitize('💎 ' + msg))
   } catch (e) { /* console log above is enough */ }
 }
 
 function clearShardTimers () {
-  if (shardIntervalTimer) { clearInterval(shardIntervalTimer); shardIntervalTimer = null }
-  if (shardFirstTimer) { clearTimeout(shardFirstTimer); shardFirstTimer = null }
-  if (shardRecheckTimer) { clearTimeout(shardRecheckTimer); shardRecheckTimer = null }
-  if (shardResponseTimer) { clearTimeout(shardResponseTimer); shardResponseTimer = null }
-  shardCycleActive = false
-  shardAwaitingBalanceUntil = 0
-  shardBalanceCmdIndex = 0
+  if (shardMidnightTimer) { clearTimeout(shardMidnightTimer); shardMidnightTimer = null }
+  if (shardSecondTimer) { clearTimeout(shardSecondTimer); shardSecondTimer = null }
+  shardNightActive = false
 }
 
-function endShardCycle (reason) {
-  shardCycleActive = false
-  shardAwaitingBalanceUntil = 0
-  shardBalanceCmdIndex = 0
-  if (shardResponseTimer) { clearTimeout(shardResponseTimer); shardResponseTimer = null }
-  if (reason) shardLog(reason)
+function scheduleShardWithdraw () {
+  clearShardTimers()
+  const next = nextDhakaMidnight()
+  const when = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Asia/Dhaka', dateStyle: 'medium', timeStyle: 'short'
+  }).format(next)
+  shardLog('next auto withdraw at 00:00 Asia/Dhaka (' + when + ') — 2 x ' +
+    SHARD_WITHDRAW_CMD + '.')
+  shardMidnightTimer = setTimeout(runShardWithdrawNight, msUntilNextDhakaMidnight())
 }
 
-// Try the balance commands in order, waiting briefly for a chat
-// response to each. A parsed balance (handleShardMessage) stops the
-// sequence; if every command stays silent the cycle ends quietly and
-// the next 10-minute check retries. No blind withdraw, ever.
-function requestShardBalance (cmdIndex) {
-  if (!bot || !bot.entity) { endShardCycle(); return }
-  shardBalanceCmdIndex = cmdIndex || 0
-  const cmd = SHARD_BALANCE_CMDS[shardBalanceCmdIndex]
-  if (!cmd) {
-    endShardCycle('no balance response from ' + SHARD_BALANCE_CMDS.join(', ') +
-      ', will retry next check.')
-    return
-  }
-  shardAwaitingBalanceUntil = Date.now() + SHARD_BALANCE_WAIT_MS
-  if (shardResponseTimer) clearTimeout(shardResponseTimer)
-  shardResponseTimer = setTimeout(() => {
-    if (!shardCycleActive) return
-    if (Date.now() < shardAwaitingBalanceUntil) return // a response is being handled
-    requestShardBalance(shardBalanceCmdIndex + 1)
-  }, SHARD_BALANCE_WAIT_MS + 500)
-  try {
-    botSay(cmd)
-    shardLog('checking balance with ' + cmd + ' ...')
-  } catch (e) {
-    endShardCycle('balance check failed to send: ' + e.message)
-  }
-}
-
-function checkShards (reason) {
-  if (!bot || !bot.entity) return
-  if (shardDailyLimitDate && shardDailyLimitDate === shardToday()) {
-    shardLog('daily limit already reached today, skipping check.')
-    return
+function doShardWithdraw () {
+  if (!bot || !bot.entity) {
+    shardLog('midnight withdraw skipped: bot is not in game.')
+    return false
   }
   if (!shardWithdrawAllowance(shardWithdrawState, shardToday()).allowed) {
     shardLog('already withdrew ' + SHARD_MAX_WITHDRAWS_PER_DAY +
-      ' times today (daily limit 1000), skipping check until tomorrow.')
-    return
+      ' times today (daily limit 1000), stopping for tonight.')
+    return false
   }
-  if (shardCycleActive) return // a cycle is already running, never spam
-  shardCycleActive = true
-  shardAttemptsThisCycle = 0
-  shardLog('balance check (' + reason + ').')
-  requestShardBalance()
+  shardWithdrawState = recordShardWithdraw(shardWithdrawState, shardToday())
+  shardLastWithdrawAt = Date.now()
+  try {
+    botSay(SHARD_WITHDRAW_CMD)
+  } catch (e) {
+    shardLog('withdraw failed to send: ' + e.message + ', stopping for tonight.')
+    return false
+  }
+  // Update line to general only, plus a short line in bot-panel.
+  const withdrawLine = shardWithdrawLogLine(
+    shardWithdrawState.count, SHARD_MAX_WITHDRAWS_PER_DAY)
+  log('Shards: ' + withdrawLine)
+  sendToDiscord(withdrawLine)
+  sendToBotLogs(withdrawLine)
+  return true
 }
 
-function handleShardBalance (balance) {
-  shardLog('balance is ' + balance + '.')
-  if (balance < SHARD_THRESHOLD) {
-    endShardCycle('below ' + SHARD_THRESHOLD + ', nothing to withdraw.')
-    return
+function runShardWithdrawNight () {
+  shardMidnightTimer = null
+  shardStoppedTonight = false
+  shardLog('midnight (Asia/Dhaka) — starting auto withdraw, 2 x ' +
+    SHARD_WITHDRAW_CMD + '.')
+  shardNightActive = true
+  const firstSent = doShardWithdraw()
+  if (firstSent && !shardStoppedTonight) {
+    shardSecondTimer = setTimeout(() => {
+      shardSecondTimer = null
+      if (!shardStoppedTonight) doShardWithdraw()
+      shardNightActive = false
+      scheduleShardWithdraw()
+    }, SHARD_WITHDRAW_GAP_MS)
+  } else {
+    shardNightActive = false
+    scheduleShardWithdraw()
   }
-  if (!shardWithdrawAllowance(shardWithdrawState, shardToday()).allowed) {
-    endShardCycle('daily withdraw cap reached (' + SHARD_MAX_WITHDRAWS_PER_DAY +
-      ' x 500 = 1000), stopping until tomorrow.')
-    return
-  }
-  if (shardAttemptsThisCycle >= SHARD_MAX_ATTEMPTS_PER_CYCLE) {
-    endShardCycle('max ' + SHARD_MAX_ATTEMPTS_PER_CYCLE + ' withdraw attempts this cycle, stopping until next check.')
-    return
-  }
-  const sinceLast = Date.now() - shardLastWithdrawAt
-  const wait = Math.max(0, 5000 - sinceLast)
-  const doWithdraw = () => {
-    if (!bot || !bot.entity) { endShardCycle(); return }
-    if (!shardWithdrawAllowance(shardWithdrawState, shardToday()).allowed) {
-      endShardCycle('daily withdraw cap reached (' + SHARD_MAX_WITHDRAWS_PER_DAY +
-        ' x 500 = 1000), stopping until tomorrow.')
-      return
-    }
-    shardAttemptsThisCycle++
-    shardWithdrawState = recordShardWithdraw(shardWithdrawState, shardToday())
-    shardLastWithdrawAt = Date.now()
-    try {
-      botSay(SHARD_WITHDRAW_CMD)
-    } catch (e) {
-      endShardCycle('withdraw failed to send: ' + e.message)
-      return
-    }
-    // The withdraw line goes to bot-panel AND bot-logs — it is the
-    // only message bot-logs ever receives.
-    const withdrawLine = shardWithdrawLogLine(
-      shardWithdrawState.count, SHARD_MAX_WITHDRAWS_PER_DAY)
-    log('Shards: ' + withdrawLine)
-    sendToDiscord(withdrawLine)
-    sendToBotLogs(withdrawLine)
-    // Re-check after a short delay; this is also the withdraw cooldown.
-    if (shardRecheckTimer) clearTimeout(shardRecheckTimer)
-    shardRecheckTimer = setTimeout(requestShardBalance, SHARD_RECHECK_DELAY_MS)
-  }
-  if (wait > 0) setTimeout(doWithdraw, wait)
-  else doWithdraw()
 }
 
 // Called for every raw server message. senderName is the resolved
-// player name when the message came from a player; balance/limit
+// player name when the message came from a player; limit/error
 // responses are system messages, so player chat is ignored here.
 function handleShardMessage (text, senderName) {
   if (senderName) return
-  const now = Date.now()
-  const awaiting = shardCycleActive && now <= shardAwaitingBalanceUntil
-  const recentWithdraw = shardLastWithdrawAt && now - shardLastWithdrawAt <= SHARD_RESPONSE_WINDOW_MS
-  if (!awaiting && !recentWithdraw) return
-  if (isShardLimitMessage(text)) {
-    shardDailyLimitDate = shardToday()
-    if (shardRecheckTimer) { clearTimeout(shardRecheckTimer); shardRecheckTimer = null }
-    endShardCycle('server says daily limit / cannot withdraw, stopping for today: ' + String(text).slice(0, 160))
-    return
+  if (!shardLastWithdrawAt) return
+  if (Date.now() - shardLastWithdrawAt > SHARD_RESPONSE_WINDOW_MS) return
+  if (!isShardLimitMessage(text)) return
+  shardStoppedTonight = true
+  if (shardSecondTimer) { clearTimeout(shardSecondTimer); shardSecondTimer = null }
+  shardLog('server says limit / insufficient / error, stopping for tonight: ' +
+    String(text).slice(0, 160))
+  if (shardNightActive) {
+    shardNightActive = false
+    scheduleShardWithdraw()
   }
-  if (!awaiting) return
-  const balance = parseShardBalance(text)
-  if (balance === null) return
-  shardAwaitingBalanceUntil = 0
-  shardBalanceCmdIndex = 0
-  if (shardResponseTimer) { clearTimeout(shardResponseTimer); shardResponseTimer = null }
-  handleShardBalance(balance)
-}
-
-function scheduleShardChecks () {
-  clearShardTimers()
-  shardFirstTimer = setTimeout(() => checkShards('after login'), SHARD_FIRST_CHECK_MS)
-  shardIntervalTimer = setInterval(() => checkShards('every 10 minutes'), SHARD_CHECK_INTERVAL_MS)
 }
 
 function startBot () {
@@ -402,7 +325,7 @@ function startBot () {
     // retry login a few times in case the auth plugin was slow
     setTimeout(sendLogin, 12000)
     setTimeout(sendLogin, 25000)
-    scheduleShardChecks()
+    scheduleShardWithdraw()
   })
 
   bot.on('chat', (username, message) => {
@@ -427,7 +350,7 @@ function startBot () {
       const senderName = nameForSender(sender)
       // skip the bot's own messages
       if (senderName === env.username) return
-      // Auto shard withdraw: watch for balance / daily-limit responses.
+      // Auto shard withdraw: watch for limit/insufficient/error replies.
       // The line still relays to Discord below as usual.
       handleShardMessage(s, senderName)
       // Whisper vs relay vs skip — see relayDecision. Server/system
@@ -459,11 +382,10 @@ function startBot () {
     } catch (e) { /* ignore */ }
   })
 
-  // /shard opens a GUI instead of answering in chat; close any window
-  // that opens while a balance check is waiting so the bot stays AFK
-  // and the next balance command can run.
+  // A shard command may open a GUI; close any window that opens
+  // during the midnight withdraw so the bot stays AFK.
   bot.on('windowOpen', (window) => {
-    if (shardCycleActive && Date.now() <= shardAwaitingBalanceUntil) {
+    if (shardNightActive) {
       try { bot.closeWindow(window) } catch (e) { /* ignore */ }
     }
   })
@@ -503,7 +425,7 @@ function sanitize (s) {
 }
 function sendToDiscord (text, pingRafi) {
   // Everything relays to bot-panel only — in-game chat/server lines,
-  // status/login events and shard check events. bot-logs and general
+  // status/login events and shard withdraw events. general
   // receive none of this. Mentions never ping except Rafi's, and only
   // when buildRelayMessage flagged a Rafi mention in player chat
   // (pingRafi).
@@ -945,7 +867,7 @@ async function startDiscord () {
       }
     }
     discordChannel = await fetchChannel('bot-panel', env.panelChannelId)
-    discordLogChannel = await fetchChannel('bot-logs', env.logChannelId)
+    discordLogChannel = await fetchChannel('general', env.logChannelId)
     if (discordChannel) {
       sendToDiscord('🟢 MCBOT bridge online.')
       sendToDiscord(sanitize(`🟢 Discord logged in as ${discordClient.user.tag}; guilds: ` +
@@ -1030,7 +952,6 @@ module.exports = {
   startDiscord,
   buildPlayerlistCard,
   buildStatusCard,
-  parseShardBalance,
   isShardLimitMessage,
   getBot: () => bot
 }
