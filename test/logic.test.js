@@ -87,27 +87,18 @@ check('relay decision drops private messages, echoes and the login command', () 
   assert.strictEqual(relayDecision('', opts).action, 'skip')
 })
 
-// ---- auto shard withdraw parsing (lib/shards.js)
+// ---- auto shard withdraw (lib/shards.js)
 const {
-  parseShardBalance,
   isShardLimitMessage,
   shardWithdrawAllowance,
   recordShardWithdraw,
-  SHARD_BALANCE_CMD,
-  SHARD_BALANCE_CMDS,
+  msUntilNextDhakaMidnight,
+  nextDhakaMidnight,
   SHARD_WITHDRAW_CMD,
-  SHARD_MAX_WITHDRAWS_PER_DAY
+  SHARD_MAX_WITHDRAWS_PER_DAY,
+  SHARD_WITHDRAW_GAP_MS
 } = require('../lib/shards')
-check('shard balance formats parse, commas included', () => {
-  assert.strictEqual(parseShardBalance('Shards: 1,250'), 1250)
-  assert.strictEqual(parseShardBalance('Your shards balance is 500'), 500)
-  assert.strictEqual(parseShardBalance('You have 2,000 shards'), 2000)
-  assert.strictEqual(parseShardBalance('Balance: 750.5 Shards'), 750.5)
-  assert.strictEqual(parseShardBalance('§aShards: §e1,000'), 1000)
-  assert.strictEqual(parseShardBalance('hello everyone'), null)
-  assert.strictEqual(parseShardBalance('You have 500 coins'), null)
-})
-check('shard daily-limit / error messages detected', () => {
+check('shard daily-limit / insufficient / error messages detected', () => {
   assert.strictEqual(isShardLimitMessage('You have reached your daily limit'), true)
   assert.strictEqual(isShardLimitMessage('You cannot withdraw more shards today'), true)
   assert.strictEqual(isShardLimitMessage('Withdraw limit reached'), true)
@@ -115,12 +106,29 @@ check('shard daily-limit / error messages detected', () => {
   assert.strictEqual(isShardLimitMessage('Successfully withdrew 500 shards'), false)
   assert.strictEqual(isShardLimitMessage('Shards: 1,250'), false)
 })
-
-check('shard commands and daily cap of 2 withdraws', () => {
-  assert.strictEqual(SHARD_BALANCE_CMD, '/shard')
-  // balance commands are tried in this order (/shard opens a GUI)
-  assert.deepStrictEqual(SHARD_BALANCE_CMDS, ['/shard', '/shards balance', '/shard balance'])
+check('midnight schedule: next 00:00 Asia/Dhaka (UTC+6)', () => {
+  const H = 60 * 60 * 1000
+  // 2026-12-31 01:27 Dhaka = 2026-12-30 19:27 UTC -> 22h33m to midnight
+  assert.strictEqual(
+    msUntilNextDhakaMidnight(new Date('2026-12-30T19:27:00Z')),
+    (22 * 60 + 33) * 60 * 1000)
+  // 23:59:30 Dhaka -> 30 seconds
+  assert.strictEqual(
+    msUntilNextDhakaMidnight(new Date('2026-12-31T17:59:30Z')), 30 * 1000)
+  // exactly midnight Dhaka -> a full day (never withdraw immediately)
+  assert.strictEqual(
+    msUntilNextDhakaMidnight(new Date('2026-12-31T18:00:00Z')), 24 * H)
+  // just after midnight Dhaka (00:00:01) -> almost a full day
+  assert.strictEqual(
+    msUntilNextDhakaMidnight(new Date('2026-12-31T18:00:01Z')), 24 * H - 1000)
+  // next midnight lands on 00:00 Dhaka = 18:00 UTC the previous day
+  assert.strictEqual(
+    nextDhakaMidnight(new Date('2026-12-30T19:27:00Z')).toISOString(),
+    '2026-12-31T18:00:00.000Z')
+})
+check('shard withdraw command, gap and daily cap of 2 withdraws', () => {
   assert.strictEqual(SHARD_WITHDRAW_CMD, '/shard withdraw 500')
+  assert.strictEqual(SHARD_WITHDRAW_GAP_MS, 10000)
   assert.strictEqual(SHARD_MAX_WITHDRAWS_PER_DAY, 2)
   let state = { date: '', count: 0 }
   assert.strictEqual(shardWithdrawAllowance(state, '2026-12-31').allowed, true)
@@ -192,9 +200,9 @@ const {
   LOG_CHANNEL_ID,
   shardWithdrawLogLine
 } = require('../lib/channels')
-check('bot-panel is the main channel, bot-logs gets only the withdraw line', () => {
+check('bot-panel is the main channel, general gets only the withdraw line', () => {
   assert.strictEqual(PANEL_CHANNEL_ID, '1587898875086250177')
-  assert.strictEqual(LOG_CHANNEL_ID, '1587898878924169216')
+  assert.strictEqual(LOG_CHANNEL_ID, '1587896535620919348')
   assert.strictEqual(shardWithdrawLogLine(1, 2), '💎 /shard withdraw 500 hoyeche (today 1/2).')
   assert.strictEqual(shardWithdrawLogLine(2, 2), '💎 /shard withdraw 500 hoyeche (today 2/2).')
 })
