@@ -94,6 +94,7 @@ const {
   shardWithdrawAllowance,
   recordShardWithdraw,
   SHARD_BALANCE_CMD,
+  SHARD_BALANCE_CMDS,
   SHARD_WITHDRAW_CMD,
   SHARD_MAX_WITHDRAWS_PER_DAY
 } = require('../lib/shards')
@@ -117,6 +118,8 @@ check('shard daily-limit / error messages detected', () => {
 
 check('shard commands and daily cap of 2 withdraws', () => {
   assert.strictEqual(SHARD_BALANCE_CMD, '/shard')
+  // balance commands are tried in this order (/shard opens a GUI)
+  assert.deepStrictEqual(SHARD_BALANCE_CMDS, ['/shard', '/shards balance', '/shard balance'])
   assert.strictEqual(SHARD_WITHDRAW_CMD, '/shard withdraw 500')
   assert.strictEqual(SHARD_MAX_WITHDRAWS_PER_DAY, 2)
   let state = { date: '', count: 0 }
@@ -180,6 +183,20 @@ check('mention line prepended only for Rafi mentions in player chat', () => {
   assert.strictEqual(everyone.pingRafi, true)
   assert.ok(!everyone.content.includes('@everyone'))
   assert.ok(everyone.content.includes('@\u200beveryone'))
+})
+
+
+// ---- Discord channel routing (lib/channels.js)
+const {
+  PANEL_CHANNEL_ID,
+  LOG_CHANNEL_ID,
+  shardWithdrawLogLine
+} = require('../lib/channels')
+check('bot-panel is the main channel, bot-logs gets only the withdraw line', () => {
+  assert.strictEqual(PANEL_CHANNEL_ID, '1587898875086250177')
+  assert.strictEqual(LOG_CHANNEL_ID, '1587898878924169216')
+  assert.strictEqual(shardWithdrawLogLine(1, 2), '💎 /shard withdraw 500 hoyeche (today 1/2).')
+  assert.strictEqual(shardWithdrawLogLine(2, 2), '💎 /shard withdraw 500 hoyeche (today 2/2).')
 })
 
 console.log(`\nAll ${passed} logic tests passed.`)
