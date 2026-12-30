@@ -13,6 +13,8 @@ retrying until it is back in game.
   here goes straight to in-game chat, exactly as typed. Slash commands
   work too — typing `/rtp` runs `/rtp` in game.
 - **Panel channel** — same chat link, plus the special commands below.
+- **Bot-logs channel** — every in-game chat/server message that goes to
+  general is also posted here, plus bot status, login and shard events.
 
 The channels have no user allowlist (the Discord server is private), so
 anyone in them can control the bot.
@@ -29,13 +31,15 @@ Private messages sent to the bot in game are never relayed to Discord.
 ## Auto shard withdraw
 
 Shortly after login, and then every 10 minutes, the bot checks its own
-shards balance with `/shards`. While the balance is 500 or more it
+shards balance with `/shard`. While the balance is 500 or more it
 automatically sends `/shard withdraw 500`, waits a few seconds,
-re-checks the balance, and repeats (max 4 withdraws per check cycle).
-If the server replies that the daily limit is reached, that it cannot
-withdraw, or with an error, the bot stops attempting withdraws for the
-rest of that day and tries again the next day. Each check, balance and
-withdraw is logged to the Discord panel channel.
+re-checks the balance, and repeats. The daily limit is 1000, so the
+bot makes at most 2 withdraws of 500 per day (Asia/Dhaka date). If the
+server replies that the daily limit is reached, that it cannot
+withdraw, or with an error, the bot also stops attempting withdraws
+for the rest of that day and tries again the next day. Each check,
+balance and withdraw is logged to the Discord panel and bot-logs
+channels.
 
 ## Railway setup
 
@@ -49,11 +53,11 @@ withdraw is logged to the Discord panel channel.
 
 The Discord bot needs the **Message Content Intent** enabled in the
 Discord Developer Portal, and permission to read/send messages and add
-reactions in both channels.
+reactions in the general, panel and bot-logs channels.
 
 ## Environment variables
 
-No secrets are in the code. Set all five in Railway Variables:
+No secrets are in the code. Set them in Railway Variables:
 
 | Variable | Value |
 | --- | --- |
@@ -62,6 +66,7 @@ No secrets are in the code. Set all five in Railway Variables:
 | `DISCORD_TOKEN` | The Discord bot token |
 | `GENERAL_CHANNEL_ID` | Optional, already set in code (1587896535620919348) |
 | `PANEL_CHANNEL_ID` | Optional, already set in code (1587898875086250177) |
+| `LOG_CHANNEL_ID` | Optional, already set in code (1587898878924169216) |
 
 To get a channel ID: Discord Settings → Advanced → turn on Developer
 Mode, then right-click the channel → Copy Channel ID.

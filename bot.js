@@ -7,7 +7,7 @@
 // retrying until it is back in game.
 //
 // Discord control (private server, no user allowlist):
-//   - In-game chat is relayed to the Discord general channel.
+//   - In-game chat is relayed to the Discord general and bot-logs channels.
 //   - Plain text typed in the general or panel channel goes to in-game
 //     chat exactly as typed, so "/rtp" (or any slash command) runs as an
 //     in-game command.
@@ -15,10 +15,11 @@
 //     image cards (status also shows the bot's inventory; cards
 //     auto-delete after 1 minute).
 //   - Auto shard withdraw: shortly after login and then every 10
-//     minutes the bot checks its shards balance with /shards and, while
+//     minutes the bot checks its shards balance with /shard and, while
 //     the balance is 500 or more, withdraws with /shard withdraw 500
-//     (max 4 attempts per check cycle, 5s+ cooldown). A daily-limit /
-//     cannot-withdraw / error response stops it for the rest of the day.
+//     (5s+ cooldown). The daily limit is 1000, so at most 2 withdraws
+//     of 500 per Asia/Dhaka day. A daily-limit / cannot-withdraw /
+//     error response also stops it for the rest of the day.
 //
 // Configuration comes from environment variables (Railway Variables):
 //   MC_USER            — Minecraft username the bot joins with
@@ -26,6 +27,7 @@
 //   DISCORD_TOKEN      — Discord bot token
 //   GENERAL_CHANNEL_ID — Discord general channel ID (in-game chat relay)
 //   PANEL_CHANNEL_ID   — Discord panel channel ID (control + cards)
+//   LOG_CHANNEL_ID     — Discord bot-logs channel ID (chat + status log)
 // plus PORT if the host provides one (health server). No secrets in code.
 
 const mineflayer = require('mineflayer')
@@ -34,7 +36,15 @@ const {
   parsePanelCommand,
   relayDecision
 } = require('./lib/panel-commands')
-const { parseShardBalance, isShardLimitMessage } = require('./lib/shards')
+const {
+  parseShardBalance,
+  isShardLimitMessage,
+  shardWithdrawAllowance,
+  recordShardWithdraw,
+  SHARD_BALANCE_CMD,
+  SHARD_WITHDRAW_CMD,
+  SHARD_MAX_WITHDRAWS_PER_DAY
+} = require('./lib/shards')
 
 // ------------------------------------------------------------- config
 const MC_HOST = 'mc.hvnbd.net'
@@ -48,7 +58,8 @@ const env = {
   loginCommand: (process.env.MC_LOGIN_CMD || '').trim(),
   discordToken: (process.env.DISCORD_TOKEN || '').trim(),
   generalChannelId: (process.env.GENERAL_CHANNEL_ID || '1587896535620919348').trim(),
-  panelChannelId: (process.env.PANEL_CHANNEL_ID || '1587898875086250177').trim()
+  panelChannelId: (process.env.PANEL_CHANNEL_ID || '1587898875086250177').trim(),
+  logChannelId: (process.env.LOG_CHANNEL_ID || '1587898878924169216').trim()
 }
 const missingEnv = []
 if (!env.username) missingEnv.push('MC_USER')
@@ -56,6 +67,7 @@ if (!env.loginCommand) missingEnv.push('MC_LOGIN_CMD')
 if (!env.discordToken) missingEnv.push('DISCORD_TOKEN')
 if (!env.generalChannelId) missingEnv.push('GENERAL_CHANNEL_ID')
 if (!env.panelChannelId) missingEnv.push('PANEL_CHANNEL_ID')
+if (!env.logChannelId) missingEnv.push('LOG_CHANNEL_ID')
 
 function log (msg) {
   console.log(`[${new Date().toISOString()}] ${msg}`)
@@ -66,7 +78,7 @@ if (missingEnv.length) {
     'Set them in Railway (Variables tab) and redeploy. ' +
     'The health server stays up so the problem is visible; the bot will not crash-loop.')
 } else {
-  log(`Config OK: joining ${MC_HOST}:${MC_PORT} as ${env.username}, general channel ${env.generalChannelId}, panel channel ${env.panelChannelId}.`)
+  log(`Config OK: joining ${MC_HOST}:${MC_PORT} as ${env.username}, general channel ${env.generalChannelId}, panel channel ${env.panelChannelId}, bot-logs channel ${env.logChannelId}.`)
 }
 
 // Health server: if the host provides a PORT (Railway does), answer HTTP
@@ -87,6 +99,22 @@ if (process.env.PORT) {
   // No PORT and incomplete config: stay alive quietly instead of exiting
   // into a crash-loop.
   setInterval(() => {}, 60 * 60 * 1000)
+}
+
+let discordClient = null
+let discordChannel = null // panel
+let discordGeneralChannel = null
+let discordLogChannel = null
+
+function sendToBotLogs (text) {
+  if (!discordLogChannel) return
+  discordLogChannel.send(sanitize(String(text)).slice(0, 1900)).catch(() => {})
+}
+
+// Console log + bot-logs channel, for bot status/login events.
+function statusLog (msg) {
+  log(msg)
+  sendToBotLogs(msg)
 }
 
 let failCount = 0
@@ -112,24 +140,23 @@ function sendLogin () {
   lastLoginSent = now
   try {
     botSay(env.loginCommand)
-    log('Sent login command.')
-  } catch (e) { log('Login chat failed: ' + e.message) }
+    statusLog('Sent login command.')
+  } catch (e) { statusLog('Login chat failed: ' + e.message) }
 }
 
 /* ---------- auto shard withdraw ---------- */
 // Rafi's rule: whenever the bot's shards balance reaches 500, withdraw
 // 500 automatically with exactly "/shard withdraw 500". Balance is
-// checked with "/shards" shortly after login and then every 10 minutes.
+// checked with "/shard" shortly after login and then every 10 minutes.
 // After each withdraw the balance is re-checked after a short delay and
 // the withdraw repeats while the balance is still >= 500, up to a small
-// max attempts per check cycle. If the server says the daily limit is
+// max attempts per check cycle, and never more than 2 withdraws per
+// Asia/Dhaka day (daily limit 1000 = 2 x 500). If the server says the daily limit is
 // reached / it cannot withdraw / an error occurred, no more attempts
 // are made that day (Asia/Dhaka date). Only system/server messages
 // received inside the short window after the bot asks for its balance
 // (or right after a withdraw) are treated as balance/limit responses,
 // so ordinary player chat mentioning shards can never trigger this.
-const SHARD_BALANCE_CMD = '/shards'
-const SHARD_WITHDRAW_CMD = '/shard withdraw 500'
 const SHARD_THRESHOLD = 500
 const SHARD_CHECK_INTERVAL_MS = 10 * 60 * 1000
 const SHARD_FIRST_CHECK_MS = 30 * 1000 // after spawn, login has settled
@@ -146,6 +173,7 @@ let shardAwaitingBalanceUntil = 0
 let shardLastWithdrawAt = 0
 let shardAttemptsThisCycle = 0
 let shardDailyLimitDate = '' // Asia/Dhaka YYYY-MM-DD when limit hit
+let shardWithdrawState = { date: '', count: 0 } // attempted withdraws today
 
 function shardToday () {
   try {
@@ -158,10 +186,14 @@ function shardToday () {
 function shardLog (msg) {
   log('Shards: ' + msg)
   // Panel channel if available (discordChannel is the panel), else the
-  // general relay. Guarded: Discord may not be ready yet.
+  // general relay, plus bot-logs. Guarded: Discord may not be ready yet.
   try {
+    const text = sanitize('💎 ' + msg).slice(0, 1900)
     const ch = discordChannel || discordGeneralChannel
-    if (ch) ch.send(sanitize('💎 ' + msg).slice(0, 1900)).catch(() => {})
+    if (ch) ch.send(text).catch(() => {})
+    if (discordLogChannel && discordLogChannel !== ch) {
+      discordLogChannel.send(text).catch(() => {})
+    }
   } catch (e) { /* console log above is enough */ }
 }
 
@@ -187,7 +219,7 @@ function requestShardBalance () {
   if (shardResponseTimer) clearTimeout(shardResponseTimer)
   shardResponseTimer = setTimeout(() => {
     if (shardCycleActive && Date.now() >= shardAwaitingBalanceUntil) {
-      endShardCycle('no balance response from /shards, will retry next check.')
+      endShardCycle('no balance response from /shard, will retry next check.')
     }
   }, SHARD_RESPONSE_WINDOW_MS + 1000)
   try {
@@ -204,6 +236,11 @@ function checkShards (reason) {
     shardLog('daily limit already reached today, skipping check.')
     return
   }
+  if (!shardWithdrawAllowance(shardWithdrawState, shardToday()).allowed) {
+    shardLog('already withdrew ' + SHARD_MAX_WITHDRAWS_PER_DAY +
+      ' times today (daily limit 1000), skipping check until tomorrow.')
+    return
+  }
   if (shardCycleActive) return // a cycle is already running, never spam
   shardCycleActive = true
   shardAttemptsThisCycle = 0
@@ -217,6 +254,11 @@ function handleShardBalance (balance) {
     endShardCycle('below ' + SHARD_THRESHOLD + ', nothing to withdraw.')
     return
   }
+  if (!shardWithdrawAllowance(shardWithdrawState, shardToday()).allowed) {
+    endShardCycle('daily withdraw cap reached (' + SHARD_MAX_WITHDRAWS_PER_DAY +
+      ' x 500 = 1000), stopping until tomorrow.')
+    return
+  }
   if (shardAttemptsThisCycle >= SHARD_MAX_ATTEMPTS_PER_CYCLE) {
     endShardCycle('max ' + SHARD_MAX_ATTEMPTS_PER_CYCLE + ' withdraw attempts this cycle, stopping until next check.')
     return
@@ -225,7 +267,13 @@ function handleShardBalance (balance) {
   const wait = Math.max(0, 5000 - sinceLast)
   const doWithdraw = () => {
     if (!bot || !bot.entity) { endShardCycle(); return }
+    if (!shardWithdrawAllowance(shardWithdrawState, shardToday()).allowed) {
+      endShardCycle('daily withdraw cap reached (' + SHARD_MAX_WITHDRAWS_PER_DAY +
+        ' x 500 = 1000), stopping until tomorrow.')
+      return
+    }
     shardAttemptsThisCycle++
+    shardWithdrawState = recordShardWithdraw(shardWithdrawState, shardToday())
     shardLastWithdrawAt = Date.now()
     try {
       botSay(SHARD_WITHDRAW_CMD)
@@ -234,7 +282,8 @@ function handleShardBalance (balance) {
       return
     }
     shardLog('balance >= ' + SHARD_THRESHOLD + ', sent ' + SHARD_WITHDRAW_CMD +
-      ' (attempt ' + shardAttemptsThisCycle + '/' + SHARD_MAX_ATTEMPTS_PER_CYCLE + ').')
+      ' (attempt ' + shardAttemptsThisCycle + '/' + SHARD_MAX_ATTEMPTS_PER_CYCLE +
+      ', today ' + shardWithdrawState.count + '/' + SHARD_MAX_WITHDRAWS_PER_DAY + ').')
     // Re-check after a short delay; this is also the withdraw cooldown.
     if (shardRecheckTimer) clearTimeout(shardRecheckTimer)
     shardRecheckTimer = setTimeout(requestShardBalance, SHARD_RECHECK_DELAY_MS)
@@ -303,7 +352,7 @@ function startBot () {
 
   bot.on('spawn', () => {
     if (spawnWatchdogTimer) { clearTimeout(spawnWatchdogTimer); spawnWatchdogTimer = null }
-    log(`Spawned. Server version: ${bot.version}`)
+    statusLog(`Spawned. Server version: ${bot.version}`)
     failCount = 0
     lastLoginSent = 0
     setTimeout(sendLogin, 4000)
@@ -353,7 +402,7 @@ function startBot () {
       if (decision.action === 'whisper') return // private messages are never relayed
       // AuthMe rejected the login -> log it.
       if (/wrong password|incorrect password|not registered|login failed/i.test(s)) {
-        log('AuthMe says the login failed (wrong password?). Check the MC_LOGIN_CMD secret.')
+        statusLog('AuthMe says the login failed (wrong password?). Check the MC_LOGIN_CMD secret.')
       }
       // login prompt fallback
       if (/\/login|please login|log in/i.test(s)) {
@@ -367,13 +416,13 @@ function startBot () {
   })
 
   bot.on('kicked', (reason) => {
-    log('KICKED: ' + JSON.stringify(reason).slice(0, 300))
+    statusLog('KICKED: ' + JSON.stringify(reason).slice(0, 300))
     scheduleReconnect()
   })
 
   bot.on('error', (err) => log('ERROR: ' + err.message))
   bot.on('end', () => {
-    log('Connection ended.')
+    statusLog('Connection ended.')
     scheduleReconnect()
   })
 }
@@ -390,22 +439,22 @@ function scheduleReconnect () {
   // Retry ladder (same as Madara): 5s, 10s, 30s, 1m, then every 5 minutes.
   const RETRY_LADDER_MS = [5000, 10000, 30000, 60000, 300000]
   const delay = RETRY_LADDER_MS[Math.min(failCount, RETRY_LADDER_MS.length) - 1]
-  log(`Reconnecting in ${delay / 1000}s ... (consecutive fails: ${failCount})`)
+  statusLog(`Reconnecting in ${delay / 1000}s ... (consecutive fails: ${failCount})`)
   setTimeout(() => { reconnectScheduled = false; startBot() }, delay)
 }
 
-/* ---------- Discord bridge (chat relay + #bot-panel) ---------- */
-let discordClient = null
-let discordChannel = null
-let discordGeneralChannel = null
+/* ---------- Discord bridge (chat relay + #bot-panel + #bot-logs) ---------- */
 
 function sanitize (s) {
   return String(s).replace(/@/g, '@\u200b') // stop @everyone / @here pings
 }
 function sendToDiscord (text) {
-  // In-game chat relays to the Discord general channel.
-  if (!discordGeneralChannel) return
-  discordGeneralChannel.send(String(text).slice(0, 1900)).catch(() => {})
+  // In-game chat/server messages relay to general AND bot-logs.
+  const out = String(text).slice(0, 1900)
+  if (discordGeneralChannel) discordGeneralChannel.send(out).catch(() => {})
+  if (discordLogChannel && discordLogChannel !== discordGeneralChannel) {
+    discordLogChannel.send(out).catch(() => {})
+  }
 }
 
 // Turn HavenCraft-style "RANK name » message" into clean "<name> message".
@@ -829,13 +878,37 @@ async function startDiscord () {
 
   discordClient.on('ready', async () => {
     log(`Discord logged in as ${discordClient.user.tag}`)
-    try {
-      discordChannel = await discordClient.channels.fetch(env.panelChannelId)
-      discordGeneralChannel = await discordClient.channels.fetch(env.generalChannelId).catch(() => null)
-      log('Discord bridge channel ready.')
+    const guilds = [...discordClient.guilds.cache.values()]
+    log('Discord guilds accessible: ' + (guilds.length
+      ? guilds.map((g) => `${g.name} (${g.id})`).join(', ')
+      : 'none — bot is not in any server yet'))
+    const textChannels = [...discordClient.channels.cache.values()]
+      .filter((c) => c && c.name)
+      .slice(0, 50)
+      .map((c) => `#${c.name} (${c.id})`)
+    log('Discord channels accessible: ' + (textChannels.length ? textChannels.join(', ') : 'none'))
+    const fetchChannel = async (label, id) => {
+      try {
+        const ch = await discordClient.channels.fetch(id)
+        log(`Discord ${label} channel ready: #${ch.name || label} (${id})`)
+        return ch
+      } catch (e) {
+        log(`Discord ${label} channel fetch failed (${id}): ${e.message}. ` +
+          'Missing Access usually means this bot has not been invited to that ' +
+          'server yet, or it lacks View Channel / Send Messages there. ' +
+          'Invite the bot to the server and check channel permissions.')
+        return null
+      }
+    }
+    discordChannel = await fetchChannel('panel', env.panelChannelId)
+    discordGeneralChannel = await fetchChannel('general', env.generalChannelId)
+    discordLogChannel = await fetchChannel('bot-logs', env.logChannelId)
+    if (discordGeneralChannel || discordLogChannel) {
       sendToDiscord('🟢 MCBOT bridge online.')
-    } catch (e) {
-      log('Discord channel fetch failed: ' + e.message)
+    }
+    if (discordLogChannel) {
+      sendToBotLogs(`🟢 Discord logged in as ${discordClient.user.tag}; guilds: ` +
+        (guilds.length ? guilds.map((g) => g.name).join(', ') : 'none'))
     }
   })
 
