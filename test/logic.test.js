@@ -1,0 +1,90 @@
+'use strict'
+// Logic tests for MCBOT's pure helpers (lib/panel-commands.js).
+// Run: node test/logic.test.js   (no dependencies needed)
+const assert = require('assert')
+const {
+  parsePanelCommand,
+  parsePrivateMessage,
+  relayDecision
+} = require('../lib/panel-commands')
+
+let passed = 0
+function check (name, fn) {
+  fn()
+  passed++
+  console.log(`ok ${passed} - ${name}`)
+}
+
+// ---- Discord panel parsing
+check('playerlist / !p and status / !s cards', () => {
+  assert.deepStrictEqual(parsePanelCommand('playerlist'), { type: 'playerlist' })
+  assert.deepStrictEqual(parsePanelCommand('!p'), { type: 'playerlist' })
+  assert.deepStrictEqual(parsePanelCommand('status'), { type: 'status' })
+  assert.deepStrictEqual(parsePanelCommand('!s'), { type: 'status' })
+})
+check('plain text relays exactly as typed, slash commands included', () => {
+  assert.deepStrictEqual(parsePanelCommand('hello everyone'), { type: 'relay', text: 'hello everyone' })
+  assert.deepStrictEqual(parsePanelCommand('/rtp'), { type: 'relay', text: '/rtp' })
+  assert.deepStrictEqual(parsePanelCommand('/msg PlayerOne hi there'), { type: 'relay', text: '/msg PlayerOne hi there' })
+  assert.deepStrictEqual(parsePanelCommand('/home base'), { type: 'relay', text: '/home base' })
+})
+check('unknown ! command and empty message', () => {
+  assert.deepStrictEqual(parsePanelCommand('!xyz'), { type: 'unknown-command' })
+  assert.deepStrictEqual(parsePanelCommand(''), { type: 'ignore' })
+  assert.deepStrictEqual(parsePanelCommand('   '), { type: 'ignore' })
+})
+
+// ---- private message extraction
+check('Essentials bracket /msg format', () => {
+  const opts = { meName: 'BotName', allowlist: [] }
+  assert.deepStrictEqual(
+    parsePrivateMessage('[PlayerOne -> me] hello', opts),
+    { sender: 'PlayerOne', text: 'hello' }
+  )
+  assert.deepStrictEqual(
+    parsePrivateMessage('[ADMIN PlayerTwo -> me] hello', opts),
+    { sender: 'PlayerTwo', text: 'hello' }
+  )
+  assert.deepStrictEqual(
+    parsePrivateMessage('[PlayerOne -> BotName] hello', opts),
+    { sender: 'PlayerOne', text: 'hello' }
+  )
+})
+check('vanilla whisper format and non-private lines', () => {
+  const opts = { meName: 'BotName', allowlist: [] }
+  assert.deepStrictEqual(
+    parsePrivateMessage('PlayerOne whispers to you: hello', opts),
+    { sender: 'PlayerOne', text: 'hello' }
+  )
+  assert.strictEqual(parsePrivateMessage('<PlayerOne> hello everyone', opts), null)
+  assert.strictEqual(parsePrivateMessage('PlayerOne joined the game', opts), null)
+})
+
+// ---- relay decision: server bracket messages must reach Discord
+check('server bracket messages relay to Discord', () => {
+  const opts = { meName: 'BotName', allowlist: [], loginCommand: '/login secret' }
+  assert.strictEqual(relayDecision('[Server] Restart in 5 minutes', opts).action, 'relay')
+  assert.strictEqual(relayDecision('[HavenCraft] Vote party at spawn!', opts).action, 'relay')
+  assert.strictEqual(relayDecision('[!] BotName joined the game', opts).action, 'relay')
+  assert.strictEqual(relayDecision('Welcome BotName to HavenCraft', opts).action, 'relay')
+  assert.strictEqual(relayDecision('ELITE PlayerOne » hello', opts).action, 'relay')
+})
+
+check('relay decision drops private messages, echoes and the login command', () => {
+  const opts = {
+    meName: 'BotName',
+    allowlist: [],
+    loginCommand: '/login secret',
+    lastBotSayText: 'hello from panel',
+    lastBotSayAt: 100000,
+    now: 101000
+  }
+  const w = relayDecision('[PlayerOne -> BotName] hello', opts)
+  assert.strictEqual(w.action, 'whisper')
+  assert.strictEqual(w.sender, 'PlayerOne')
+  assert.strictEqual(relayDecision('hello from panel', opts).action, 'skip')
+  assert.strictEqual(relayDecision('/login secret', opts).action, 'skip')
+  assert.strictEqual(relayDecision('', opts).action, 'skip')
+})
+
+console.log(`\nAll ${passed} logic tests passed.`)
