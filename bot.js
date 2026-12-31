@@ -9,16 +9,20 @@
 // Discord control (private server, no user allowlist):
 //   - Single main channel: bot-panel. ALL in-game chat/server relay
 //     goes there Madara-style: player chat as "<PlayerName> message"
-//     (no rank/team tags), server lines as readable text. A player
-//     message mentioning Rafi (rafi / .Rafi_PRX / alxxq) prepends a
-//     real Discord mention so it pings him; nothing else pings.
-//     Status/login events and shard withdraw events also post there.
+//     (no rank/team tags), server lines as readable text. Relayed
+//     text never pings anyone. Status/login events and shard
+//     withdraw events also post there.
 //   - Plain text typed in bot-panel goes to in-game chat exactly as
 //     typed, so "/rtp" (or any slash command) runs as an in-game
 //     command.
 //   - Special commands in bot-panel: !p / playerlist and !s / status
 //     image cards (status also shows the bot's inventory; cards
-//     auto-delete after 1 minute).
+//     auto-delete after 1 minute), /logout (or !logout) to leave the
+//     Minecraft server and stay offline — hosting and Discord stay
+//     online, no auto-reconnect — and /login (or !login) to join
+//     again (AuthMe login, AFK and the midnight shard schedule
+//     resume). While logged out, other panel messages just get a
+//     short "bot is offline" reply.
 //   - general receives ONLY one specific message: the shard-withdraw
 //     line when /shard withdraw 500 is sent. No chat, no status, no
 //     balance checks go there. The general channel gets nothing.
@@ -57,10 +61,7 @@ const {
   SHARD_MAX_WITHDRAWS_PER_DAY,
   SHARD_WITHDRAW_GAP_MS
 } = require('./lib/shards')
-const {
-  buildRelayMessage,
-  RAFI_DISCORD_ID
-} = require('./lib/relay-format')
+const { buildRelayMessage } = require('./lib/relay-format')
 const {
   PANEL_CHANNEL_ID,
   LOG_CHANNEL_ID,
@@ -142,6 +143,8 @@ function statusLog (msg) {
 
 let failCount = 0
 let bot = null
+let loggedOut = false // true after panel /logout: stay offline, no auto-reconnect
+let lastLogoutAt = 0
 let spawnWatchdogTimer = null // forces a reconnect if a connection hangs before spawn
 let reconnectScheduled = false // prevents double-scheduling when kick+end fire together
 let lastLoginSent = 0
@@ -223,6 +226,10 @@ function scheduleShardWithdraw () {
 }
 
 function doShardWithdraw () {
+  if (loggedOut) {
+    shardLog('midnight withdraw skipped: bot is logged out (send /login in bot-panel to join again).')
+    return false
+  }
   if (!bot || !bot.entity) {
     shardLog('midnight withdraw skipped: bot is not in game.')
     return false
@@ -288,6 +295,16 @@ function handleShardMessage (text, senderName) {
 }
 
 function startBot () {
+  if (loggedOut) {
+    log('Minecraft connection not started: bot is logged out (panel /login joins again).')
+    return
+  }
+  if (bot) {
+    // Already connected/connecting (e.g. a reconnect timer firing
+    // right after a panel /login) — never run two bots at once.
+    log('Minecraft connection not started: a bot instance already exists.')
+    return
+  }
   if (!env.username || !env.loginCommand) {
     log('Minecraft connection not started: MC_USER and/or MC_LOGIN_CMD missing.')
     return
@@ -376,9 +393,9 @@ function startBot () {
         setTimeout(sendLogin, 1500)
       }
       // relay -> Discord Madara-style: "<PlayerName> message" with no
-      // rank/team tags; a Rafi mention in player chat pings him.
+      // rank/team tags and no mention ping for anyone.
       const relay = buildRelayMessage(s, senderName)
-      sendToDiscord(relay.content, relay.pingRafi)
+      sendToDiscord(relay.content)
     } catch (e) { /* ignore */ }
   })
 
@@ -391,12 +408,14 @@ function startBot () {
   })
 
   bot.on('kicked', (reason) => {
+    if (loggedOut) { log('Kicked after panel /logout, staying offline.'); return }
     statusLog('KICKED: ' + JSON.stringify(reason).slice(0, 300))
     scheduleReconnect()
   })
 
   bot.on('error', (err) => log('ERROR: ' + err.message))
   bot.on('end', () => {
+    if (loggedOut) { log('Connection ended after panel /logout, staying offline.'); return }
     statusLog('Connection ended.')
     scheduleReconnect()
   })
@@ -404,6 +423,14 @@ function startBot () {
 
 /* ---------- reconnect logic ---------- */
 function scheduleReconnect () {
+  if (loggedOut) {
+    // Panel /logout: hosting and Discord stay online, the bot stays
+    // out of the game. No auto-reconnect. The midnight shard timer
+    // is left running so a logged-out midnight is logged as skipped.
+    if (spawnWatchdogTimer) { clearTimeout(spawnWatchdogTimer); spawnWatchdogTimer = null }
+    bot = null
+    return
+  }
   if (reconnectScheduled) return // kick+end (or the watchdog) can race here
   if (!env.username || !env.loginCommand) return // nothing to reconnect
   reconnectScheduled = true
@@ -418,21 +445,61 @@ function scheduleReconnect () {
   setTimeout(() => { reconnectScheduled = false; startBot() }, delay)
 }
 
+/* ---------- panel /logout + /login ---------- */
+// /logout: quit the Minecraft server and stay offline. Hosting and
+// Discord stay online; nothing auto-reconnects. This frees the
+// account so it can be used from a launcher; /login joins again.
+function logoutBot () {
+  if (loggedOut) {
+    sendToDiscord('Bot is already logged out. Send /login to join again.')
+    return
+  }
+  loggedOut = true
+  lastLogoutAt = Date.now()
+  reconnectScheduled = false
+  if (spawnWatchdogTimer) { clearTimeout(spawnWatchdogTimer); spawnWatchdogTimer = null }
+  const old = bot
+  bot = null
+  try { if (old) old.quit('Logged out from Discord panel') } catch (e) { /* already gone */ }
+  // Keep the midnight shard schedule alive so a logged-out midnight
+  // is skipped and logged in the panel instead of silently missed.
+  if (!shardMidnightTimer && !shardNightActive) scheduleShardWithdraw()
+  statusLog('Bot logged out. Send /login to join again.')
+}
+
+// /login: join the server again. Spawn handling sends the AuthMe
+// login, AFK resumes and the midnight shard schedule is re-armed.
+function loginBot () {
+  if (!loggedOut) {
+    sendToDiscord(bot && bot.entity
+      ? 'Bot is already logged in.'
+      : 'Bot is already joining, give it a moment.')
+    return
+  }
+  loggedOut = false
+  failCount = 0
+  reconnectScheduled = false
+  statusLog('Logging in again...')
+  // Give the old session a moment to clear so the server does not
+  // see a duplicate login right after a /logout.
+  const wait = Math.max(0, 2000 - (Date.now() - lastLogoutAt))
+  if (wait > 0) setTimeout(startBot, wait)
+  else startBot()
+}
+
 /* ---------- Discord bridge (single main channel: #bot-panel) ---------- */
 
 function sanitize (s) {
   return String(s).replace(/@/g, '@\u200b') // stop @everyone / @here pings
 }
-function sendToDiscord (text, pingRafi) {
+function sendToDiscord (text) {
   // Everything relays to bot-panel only — in-game chat/server lines,
   // status/login events and shard withdraw events. general
-  // receive none of this. Mentions never ping except Rafi's, and only
-  // when buildRelayMessage flagged a Rafi mention in player chat
-  // (pingRafi).
+  // receives none of this. Relayed text never pings anyone.
   if (!discordChannel) return
   const payload = {
     content: String(text).slice(0, 1900),
-    allowedMentions: pingRafi ? { users: [RAFI_DISCORD_ID] } : { parse: [] }
+    allowedMentions: { parse: [] }
   }
   discordChannel.send(payload).catch(() => {})
 }
@@ -888,6 +955,18 @@ async function startDiscord () {
       // bot-panel may control the bot.
       const parsed = parsePanelCommand(msg.content)
       if (parsed.type === 'ignore') return
+      if (parsed.type === 'login') {
+        loginBot()
+        return
+      }
+      if (loggedOut) {
+        await msg.reply('Bot is offline. Send /login to join again.').catch(() => {})
+        return
+      }
+      if (parsed.type === 'logout') {
+        logoutBot()
+        return
+      }
       if (parsed.type === 'playerlist') {
         await replyPlayerList(msg)
         return
@@ -897,7 +976,7 @@ async function startDiscord () {
         return
       }
       if (parsed.type === 'unknown-command') {
-        await msg.reply('Commands: !p / playerlist | !s / status — anything else typed here goes straight to in-game chat (slash commands like /rtp run in game).').catch(() => {})
+        await msg.reply('Commands: !p / playerlist | !s / status | /logout (leave server, stay offline) | /login (join again) — anything else typed here goes straight to in-game chat (slash commands like /rtp run in game).').catch(() => {})
         return
       }
       // Plain message -> game chat exactly as typed (bridge). A leading

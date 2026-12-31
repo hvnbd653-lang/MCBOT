@@ -10,8 +10,8 @@ retrying until it is back in game.
 ## Discord control
 
 - **Bot-panel channel** — the single main channel. All in-game
-  chat/server relay, Rafi mention pings, bot status/login events and
-  shard withdraw events appear here. Plain text typed here goes straight
+  chat/server relay, bot status/login events and shard withdraw
+  events appear here. Relayed chat never pings anyone. Plain text typed here goes straight
   to in-game chat, exactly as typed. Slash commands work too — typing
   `/rtp` runs `/rtp` in game. The special commands below also work here.
 - **General channel** — receives only one specific message: the
@@ -27,16 +27,20 @@ Special commands:
 | --- | --- |
 | `!p` or `playerlist` | Online players card (auto-deletes after 1 minute) |
 | `!s` or `status` | Status card with position, health, hunger, nearby players/entities and the bot's inventory (auto-deletes after 1 minute) |
+| `/logout` or `!logout` | Bot leaves the Minecraft server and stays offline. Hosting and Discord stay online, no auto-reconnect — the account is free to use from a launcher |
+| `/login` or `!login` | Bot joins the server again (AuthMe login, AFK and the midnight shard schedule resume) |
+
+While logged out, panel messages other than `/login` just get a short
+"bot is offline" reply. If midnight passes while logged out, that
+night's shard withdraw is skipped and logged in bot-panel.
 
 Private messages sent to the bot in game are never relayed to Discord.
 
 Relay format is Madara-style: player chat appears as
 `<PlayerName> message` with no rank/team tags, and server/system
 lines (join/leave, team notices, announcements) appear as readable
-text. If a player message mentions Rafi (`rafi`, `.Rafi_PRX` or
-`alxxq`), a mention line is prepended so it pings him on Discord.
-Nothing else in the relay can ping — `@everyone` and other mentions
-in in-game text are neutralised.
+text. Nothing in the relay can ping — `@everyone` and other mentions
+in in-game text are neutralised, and there is no mention alert.
 
 ## Auto shard withdraw
 
