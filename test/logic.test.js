@@ -22,6 +22,15 @@ check('playerlist / !p and status / !s cards', () => {
   assert.deepStrictEqual(parsePanelCommand('status'), { type: 'status' })
   assert.deepStrictEqual(parsePanelCommand('!s'), { type: 'status' })
 })
+check('/login and /logout panel commands (slash and ! forms)', () => {
+  assert.deepStrictEqual(parsePanelCommand('/login'), { type: 'login' })
+  assert.deepStrictEqual(parsePanelCommand('!login'), { type: 'login' })
+  assert.deepStrictEqual(parsePanelCommand('/logout'), { type: 'logout' })
+  assert.deepStrictEqual(parsePanelCommand('!logout'), { type: 'logout' })
+  assert.deepStrictEqual(parsePanelCommand('  /LOGOUT  '), { type: 'logout' })
+  // exact match only: an AuthMe login typed in the panel still relays
+  assert.deepStrictEqual(parsePanelCommand('/login secret'), { type: 'relay', text: '/login secret' })
+})
 check('plain text relays exactly as typed, slash commands included', () => {
   assert.deepStrictEqual(parsePanelCommand('hello everyone'), { type: 'relay', text: 'hello everyone' })
   assert.deepStrictEqual(parsePanelCommand('/rtp'), { type: 'relay', text: '/rtp' })
@@ -141,12 +150,10 @@ check('shard withdraw command, gap and daily cap of 2 withdraws', () => {
   assert.strictEqual(shardWithdrawAllowance(state, '2027-01-01').count, 0)
 })
 
-// ---- Madara-style relay format + Rafi mention (lib/relay-format.js)
+// ---- Madara-style relay format, no mention pings (lib/relay-format.js)
 const {
   formatRelayLine,
-  mentionsRafi,
-  buildRelayMessage,
-  RAFI_MENTION_LINE
+  buildRelayMessage
 } = require('../lib/relay-format')
 check('player chat relays as <Name> message, rank/team tags stripped', () => {
   assert.strictEqual(formatRelayLine('Elite ELITE Fardinax » kiyer level').text, '<Fardinax> kiyer level')
@@ -165,32 +172,19 @@ check('server/system lines pass through as readable text', () => {
   assert.strictEqual(formatRelayLine('Fardinax joined the game').isPlayerChat, false)
   assert.strictEqual(formatRelayLine('[Server] Restart in 5 minutes').text, '[Server] Restart in 5 minutes')
 })
-check('Rafi mention matching is word-ish and case-insensitive', () => {
-  assert.strictEqual(mentionsRafi('rafi vai aso'), true)
-  assert.strictEqual(mentionsRafi('@Rafi!'), true)
-  assert.strictEqual(mentionsRafi('.Rafi_PRX koi'), true)
-  assert.strictEqual(mentionsRafi('RAFI_PRX'), true)
-  assert.strictEqual(mentionsRafi('alxxq aso'), true)
-  assert.strictEqual(mentionsRafi('rafiq aso'), false)
-  assert.strictEqual(mentionsRafi('xrafi'), false)
-  assert.strictEqual(mentionsRafi('alxxq2'), false)
-  assert.strictEqual(mentionsRafi('hello everyone'), false)
-})
-check('mention line prepended only for Rafi mentions in player chat', () => {
+check('relay never pings: no mention line, @s neutralised', () => {
+  // mentioning Rafi by name is just plain relay text now
   const hit = buildRelayMessage('ELITE Fardinax » rafi vai aso')
-  assert.strictEqual(hit.pingRafi, true)
-  assert.strictEqual(hit.content, RAFI_MENTION_LINE + '\n<Fardinax> rafi vai aso')
-  assert.ok(hit.content.startsWith('<@1462853359714308340> 🔔'))
-  // no mention, Rafi's own chat, and system lines never ping
-  assert.strictEqual(buildRelayMessage('ELITE Fardinax » hello').pingRafi, false)
-  assert.strictEqual(buildRelayMessage('ADMIN .Rafi_PRX » rafi').pingRafi, false)
-  assert.strictEqual(buildRelayMessage('alxxq » alxxq').pingRafi, false)
-  assert.strictEqual(buildRelayMessage('.Rafi_PRX joined the game').pingRafi, false)
-  // other @s in relayed text are neutralised, never real mentions
-  const everyone = buildRelayMessage('ELITE Fardinax » @everyone rafi')
-  assert.strictEqual(everyone.pingRafi, true)
+  assert.strictEqual(hit.content, '<Fardinax> rafi vai aso')
+  assert.ok(!hit.content.includes('<@'))
+  assert.ok(!hit.content.includes('🔔'))
+  assert.strictEqual(buildRelayMessage('ADMIN .Rafi_PRX » rafi').content, '<.Rafi_PRX> rafi')
+  assert.strictEqual(buildRelayMessage('.Rafi_PRX joined the game').content, '.Rafi_PRX joined the game')
+  // @everyone / user mentions in relayed text are neutralised
+  const everyone = buildRelayMessage('ELITE Fardinax » @everyone <@123456> rafi')
   assert.ok(!everyone.content.includes('@everyone'))
   assert.ok(everyone.content.includes('@\u200beveryone'))
+  assert.ok(!everyone.content.includes('<@123456>'))
 })
 
 
