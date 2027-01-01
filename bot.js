@@ -68,6 +68,7 @@ const {
   GENERAL_CHANNEL_ID,
   shardWithdrawLogLine
 } = require('./lib/channels')
+const { createMissionRunner } = require('./lib/sabbir_mission-runner');
 
 // ------------------------------------------------------------- config
 const MC_HOST = 'mc.hvnbd.net'
@@ -1023,6 +1024,8 @@ process.on('SIGTERM', () => {
 if (require.main === module) {
   startDiscord()
   startBot()
+  const missions = createMissionRunner({ getBot: () => bot, isLoggedOut: () => loggedOut, username: 'SABBIR8790', log, notify: (msg) => sendToDiscord(msg) })
+  missions.start()
 }
 
 // Test hooks (used by test/; harmless in production).
